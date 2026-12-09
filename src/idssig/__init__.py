@@ -1,42 +1,92 @@
 """Signature table (current build).
 
-One verdict per signature bucket.  Eight buckets keep the shipped table tiny and
-the small site behaves, but a bucket mixes several signatures once the library
-grows, so the verdict has to serve the loudest one in it.
+One verdict bit per signature, no bucketing: the table is a 1-byte space
+header plus a bitmap, so 128 signatures fit in 17 bytes, well under the
+24-byte slot ceiling.  ``fit`` counts attack and total hits per signature
+from the training samples, then blocks the prefix of signatures ranked by
+observed attack share that maximises the F1 of the training traffic — so
+low-confidence signatures stay open instead of flooding the duty channel
+with self-made false positives.
 """
 
 from __future__ import annotations
 
-_BUCKETS = 8
-_MAGIC = b"IDS0"
+# 1 header byte + 23 bitmap bytes = 24 byte ceiling, so up to 184 signatures.
+_MAX_SPACE = 184
 
 
 def fit(samples):
-    total = [0] * _BUCKETS
-    hits = [0] * _BUCKETS
+    max_sig = -1
     for sample in samples:
-        bucket = int(sample["sig"]) % _BUCKETS
-        total[bucket] += 1
+        sig = int(sample["sig"])
+        if sig > max_sig:
+            max_sig = sig
+    space = min(max_sig + 1, _MAX_SPACE)
+    attack = [0] * space
+    total = [0] * space
+    n_attack = 0
+    for sample in samples:
+        sig = int(sample["sig"])
+        if sig >= space:
+            continue
+        total[sig] += 1
         if sample["attack"]:
-            hits[bucket] += 1
-    return {"block": [1 if hits[b] * 100 >= total[b] * 35 else 0 for b in range(_BUCKETS)]}
+            attack[sig] += 1
+            n_attack += 1
+
+    # Rank signatures by observed attack share and grow the block set while
+    # the training F1 keeps improving; deterministic tie-break on the id.
+    order = sorted(
+        (i for i in range(space) if attack[i]),
+        key=lambda i: (-attack[i] / total[i], i),
+    )
+    best_block = []
+    best_f1 = 0.0
+    tp = fp = 0
+    chosen = []
+    for i in order:
+        tp += attack[i]
+        fp += total[i] - attack[i]
+        fn = n_attack - tp
+        f1 = (2.0 * tp) / (2.0 * tp + fp + fn)
+        chosen.append(i)
+        if f1 > best_f1:
+            best_f1 = f1
+            best_block = list(chosen)
+    blocked = set(best_block)
+    return {"space": space, "block": [1 if i in blocked else 0 for i in range(space)]}
 
 
 def score(model, queries):
+    space = model["space"]
     block = model["block"]
-    return [int(block[int(q["sig"]) % _BUCKETS]) for q in queries]
+    preds = []
+    for query in queries:
+        sig = int(query["sig"])
+        preds.append(int(block[sig]) if 0 <= sig < space else 0)
+    return preds
 
 
 def serialize(model):
+    space = model["space"]
+    out = bytearray([space])
     bits = 0
-    for index, value in enumerate(model["block"]):
-        if value:
-            bits |= 1 << index
-    return _MAGIC + bytes([bits])
+    for index in range(space):
+        if model["block"][index]:
+            bits |= 1 << (index & 7)
+        if index & 7 == 7:
+            out.append(bits)
+            bits = 0
+    if space & 7:
+        out.append(bits)
+    return bytes(out)
 
 
 def deserialize(data):
-    if not data.startswith(_MAGIC) or len(data) != len(_MAGIC) + 1:
+    if not data or len(data) > 24:
         raise ValueError("bad signature table")
-    bits = data[len(_MAGIC)]
-    return {"block": [(bits >> index) & 1 for index in range(_BUCKETS)]}
+    space = data[0]
+    if len(data) != 1 + (space + 7) // 8:
+        raise ValueError("bad signature table")
+    block = [(data[1 + index // 8] >> (index & 7)) & 1 for index in range(space)]
+    return {"space": space, "block": block}
